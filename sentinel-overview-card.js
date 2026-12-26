@@ -1,5 +1,5 @@
 
-const CARD_VERSION = "0.2.3";
+const CARD_VERSION = "0.2.4";
 const CARD_TAG = "sentinel-overview-card";
 const IMPORTANCE_LEVELS = ["low", "normal", "high", "critical"];
 
@@ -64,7 +64,11 @@ const STRINGS = {
     delete: "Delete",
     clear_history: "Clear",
     acknowledge_all: "Acknowledge all",
-    filter: "Filter",
+    channels: "Channels",
+    labels: "Labels",
+    sources: "Sources",
+    scheduled: "Scheduled",
+    calendar: "Calendar",
     confirm_clear_history: "Clear all history? This can't be undone.",
     today: "Today",
     yesterday: "Yesterday",
@@ -78,7 +82,11 @@ const STRINGS = {
     delete: "Slett",
     clear_history: "Tøm",
     acknowledge_all: "Bekreft alle",
-    filter: "Filtrer",
+    channels: "Kanaler",
+    labels: "Etiketter",
+    sources: "Kilder",
+    scheduled: "Planlagt",
+    calendar: "Kalender",
     confirm_clear_history: "Tøm all historikk? Dette kan ikke angres.",
     today: "I dag",
     yesterday: "I går",
@@ -121,6 +129,23 @@ function recordChannelKeys(record) {
 
 function recordLabelKeys(record) {
   return (Array.isArray(record.labels) ? record.labels : []).map(lower);
+}
+
+function recordSourceKeys(record) {
+  const source = lower(record.source).trim();
+  return source ? [source] : [];
+}
+
+const CHIP_GROUPS = [
+  { id: "channel", option: "show_channel_chips", title: "channels", icon: "mdi:tune-variant", keys: recordChannelKeys },
+  { id: "label", option: "show_label_chips", title: "labels", icon: "mdi:label-outline", keys: recordLabelKeys },
+  { id: "source", option: "show_source_chips", title: "sources", icon: "mdi:import", keys: recordSourceKeys },
+];
+
+function migrateConfig(config) {
+  if (!config || !("show_filter_bar" in config)) return config;
+  const { show_filter_bar: enabled, ...rest } = config;
+  return enabled ? { show_channel_chips: true, show_label_chips: true, ...rest } : rest;
 }
 
 function matchesFilter(record, filter) {
@@ -178,7 +203,11 @@ class SentinelApi {
 
   subscribe(name, onEvent, params = {}) {
     return this._withPrefix((prefix) =>
-      this.hass.connection.subscribeMessage(onEvent, { ...params, type: `${prefix}/${name}` })
+      this.hass.connection.subscribeMessage(
+        onEvent,
+        { ...params, type: `${prefix}/${name}` },
+        { resubscribe: false }
+      )
     );
   }
 
@@ -344,12 +373,19 @@ const OVERVIEW_STYLES = `
         }
 
         /* MD3 filter chips: 32px, 8px corners, label-large, state layer, check icon when selected. */
-        .filter-bar {
+        .filter-host {
+          flex: 0 0 auto;
           display: flex;
-          flex-wrap: wrap;
+          flex-direction: column;
           gap: 8px;
-          padding: 0 16px 8px;
+          max-height: 40%;
+          overflow-y: auto;
+          scrollbar-width: thin;
+          padding: 4px 16px 8px;
         }
+        .filter-host:empty { display: none; }
+        .chip-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .chip-group-icon { --mdc-icon-size: 18px; color: var(--secondary-text-color); }
         .chip {
           position: relative;
           display: inline-flex;
@@ -368,8 +404,10 @@ const OVERVIEW_STYLES = `
           line-height: 20px;
           letter-spacing: 0.1px;
           cursor: pointer;
+          max-width: min(100%, 240px);
           overflow: hidden;
         }
+        .chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .chip::before {
           content: "";
           position: absolute;
@@ -387,7 +425,7 @@ const OVERVIEW_STYLES = `
           background: var(--md-sys-color-secondary-container, color-mix(in srgb, var(--primary-color, #0a84ff) 20%, transparent));
           color: var(--md-sys-color-on-secondary-container, var(--primary-text-color));
         }
-        .chip-icon { --mdc-icon-size: 18px; width: 18px; height: 18px; }
+        .chip-icon { --mdc-icon-size: 18px; width: 18px; height: 18px; flex-shrink: 0; }
 
         .scroll-area {
           flex: 1 1 auto;
@@ -576,7 +614,7 @@ class SentinelOverviewCard extends HTMLElement {
     this._api = new SentinelApi();
     this._notifications = [];
     this._sentinelConfig = null;
-    this._viewFilter = { channel: null, labels: [] };
+    this._chipFilter = Object.fromEntries(CHIP_GROUPS.map((group) => [group.id, new Set()]));
     this._rowCache = new Map();
     this._configVersion = 0;
     this._sentinelConfigVersion = 0;
@@ -589,7 +627,10 @@ class SentinelOverviewCard extends HTMLElement {
     this._subscribed = false;
     this._unsubscribe = null;
     this._lightboxSrc = null;
-    this._onReconnect = () => this._fetchList();
+    this._onReconnect = () => {
+      this._unsubscribe = null;
+      this._connect();
+    };
 
     this.shadowRoot.addEventListener("click", (event) => {
       const target = event.target;
@@ -611,24 +652,9 @@ class SentinelOverviewCard extends HTMLElement {
         this._clearHistory();
         return;
       }
-      const channelChip = target.closest("[data-filter-channel]");
-      if (channelChip) {
-        const key = channelChip.dataset.filterChannel || null;
-        this._viewFilter = { channel: this._viewFilter.channel === key ? null : key, labels: [] };
-        this._visible = this._pageSize();
-        this._render();
-        return;
-      }
-      const labelChip = target.closest("[data-filter-label]");
-      if (labelChip) {
-        const key = labelChip.dataset.filterLabel;
-        const labels = this._viewFilter.labels;
-        this._viewFilter = {
-          ...this._viewFilter,
-          labels: labels.includes(key) ? labels.filter((l) => l !== key) : [...labels, key],
-        };
-        this._visible = this._pageSize();
-        this._render();
+      const chip = target.closest("[data-chip-group]");
+      if (chip) {
+        this._toggleChip(chip.dataset.chipGroup, chip.dataset.chipKey);
         return;
       }
       const lightboxTrigger = target.closest("[data-lightbox-src]");
@@ -660,7 +686,9 @@ class SentinelOverviewCard extends HTMLElement {
       show_importance: true,
       show_clear_history: true,
       show_delete_button: true,
-      show_filter_bar: false,
+      show_channel_chips: false,
+      show_label_chips: false,
+      show_source_chips: false,
       image_display_mode: "thumbnail",
       history_channels: [],
       history_channels_mode: "include",
@@ -677,7 +705,7 @@ class SentinelOverviewCard extends HTMLElement {
       card_border_color: null,
       card_border_width: null,
       tap_action: { action: "none" },
-      ...config,
+      ...migrateConfig(config),
     };
     this._configVersion += 1;
     const query = JSON.stringify([this._historyQuery(), this._maxItems(), this._pageSize(), this._config.ticker_limit]);
@@ -685,18 +713,21 @@ class SentinelOverviewCard extends HTMLElement {
     this._lastQuery = query;
     this._visible = Math.max(this._visible, this._pageSize());
     this._render();
+    this._start();
   }
 
   set hass(hass) {
     this._hass = hass;
     this._api.hass = hass;
-    if (!this._subscribed) {
-      this._subscribed = true;
-      hass.connection.addEventListener("ready", this._onReconnect);
-      this._subscribe();
-      this._fetchList();
-      this._render();
-    }
+    this._start();
+  }
+
+  _start() {
+    if (this._subscribed || !this._hass || !this._config || !this.isConnected) return;
+    this._subscribed = true;
+    this._hass.connection.addEventListener("ready", this._onReconnect);
+    this._connect();
+    this._render();
   }
 
   _lang() {
@@ -731,6 +762,7 @@ class SentinelOverviewCard extends HTMLElement {
   }
 
   connectedCallback() {
+    this._start();
     this._dayTimer ??= setInterval(() => {
       const today = new Date().toDateString();
       if (today !== this._today) {
@@ -744,6 +776,8 @@ class SentinelOverviewCard extends HTMLElement {
     clearInterval(this._dayTimer);
     this._dayTimer = null;
     this._hass?.connection.removeEventListener("ready", this._onReconnect);
+    this._connectToken = null;
+    clearTimeout(this._retryTimer);
     if (this._unsubscribe) {
       this._unsubscribe();
       this._unsubscribe = null;
@@ -762,16 +796,27 @@ class SentinelOverviewCard extends HTMLElement {
     };
   }
 
-  async _subscribe() {
+  async _connect(retryDelay = 5000) {
+    const token = (this._connectToken = {});
+    clearTimeout(this._retryTimer);
     try {
-      this._unsubscribe = await this._api.subscribe("subscribe", (msg) => {
+      const unsubscribe = await this._api.subscribe("subscribe", (msg) => {
         if (msg.notification) this._onUpdate(msg.notification);
         if (msg.deleted_ids) this._onDelete(msg.deleted_ids);
         if (msg.config) this._setSentinelConfig(msg.config);
       });
+      if (token !== this._connectToken) {
+        unsubscribe();
+        return;
+      }
+      this._unsubscribe = unsubscribe;
     } catch (err) {
-      console.error(`${CARD_TAG}: failed to subscribe`, err);
+      if (token !== this._connectToken) return;
+      console.warn(`${CARD_TAG}: failed to subscribe, retrying`, err);
+      this._retryTimer = setTimeout(() => this._connect(Math.min(retryDelay * 2, 60000)), retryDelay);
+      return;
     }
+    await this._fetchList();
   }
 
   _pageSize() {
@@ -906,8 +951,7 @@ class SentinelOverviewCard extends HTMLElement {
   }
 
   async _acknowledgeAll() {
-    const ids = this._notifications.filter((n) => n.requires_ack && !n.acknowledged).map((n) => n.id);
-    await Promise.all(ids.map((id) => this._acknowledge(id)));
+    await Promise.all(this._shownUnacknowledged.map((n) => this._acknowledge(n.id)));
   }
 
   async _delete(notificationId) {
@@ -931,42 +975,72 @@ class SentinelOverviewCard extends HTMLElement {
     return channelDefs(this._sentinelConfig).find((c) => lower(c.key) === lower(key))?.name || key;
   }
 
-  _applyViewFilter(records) {
-    const { channel, labels } = this._viewFilter;
-    if (!channel) return records;
-    return records.filter(
-      (r) =>
-        recordChannelKeys(r).includes(channel) &&
-        (!labels.length || labels.some((l) => recordLabelKeys(r).includes(l)))
-    );
+  _toggleChip(groupId, key) {
+    const selected = this._chipFilter[groupId];
+    if (!selected.delete(key)) selected.add(key);
+    this._visible = this._pageSize();
+    this._render();
+    [...this._filterHostEl.querySelectorAll("[data-chip-group]")]
+      .find((el) => el.dataset.chipGroup === groupId && el.dataset.chipKey === key)
+      ?.focus();
   }
 
-  _chipHtml(attr, value, label, selected) {
+  _activeChipGroups() {
+    return CHIP_GROUPS.filter((group) => this._config[group.option] && this._chipFilter[group.id].size);
+  }
+
+  _applyChipFilter(records, exceptGroup = null) {
+    const active = this._activeChipGroups().filter((group) => group !== exceptGroup);
+    if (!active.length) return records;
+    return records.filter((r) => active.every((group) => group.keys(r).some((key) => this._chipFilter[group.id].has(key))));
+  }
+
+  _chipLabel(group, key, record) {
+    if (group.id === "channel") return this._channelName(key);
+    if (group.id === "label") return labelName(this._sentinelConfig, key);
+    const source = String(record?.source ?? key).trim();
+    const [, kind, name] = /^(scheduled|calendar):(.+)$/.exec(source) || [];
+    return kind ? `${this._t(kind)}: ${name}` : source;
+  }
+
+  _groupChips(group, records) {
+    const labels = new Map();
+    for (const record of this._applyChipFilter(records, group)) {
+      for (const key of group.keys(record)) {
+        if (!labels.has(key)) labels.set(key, this._chipLabel(group, key, record));
+      }
+    }
+    for (const key of this._chipFilter[group.id]) {
+      if (!labels.has(key)) {
+        labels.set(key, this._chipLabel(group, key, records.find((r) => group.keys(r).includes(key))));
+      }
+    }
+    return [...labels]
+      .map(([key, label]) => ({ key, label, selected: this._chipFilter[group.id].has(key) }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }
+
+  _renderChips(records) {
+    return CHIP_GROUPS.filter((group) => this._config[group.option])
+      .map((group) => {
+        const chips = this._groupChips(group, records);
+        if (!chips.length) return "";
+        const title = esc(this._t(group.title));
+        return (
+          `<div class="chip-group" role="group" aria-label="${title}">` +
+          `<ha-icon class="chip-group-icon" icon="${group.icon}" title="${title}"></ha-icon>` +
+          chips.map((chip) => this._chipHtml(group.id, chip)).join("") +
+          `</div>`
+        );
+      })
+      .join("");
+  }
+
+  _chipHtml(groupId, { key, label, selected }) {
     const check = selected ? `<ha-icon class="chip-icon" icon="mdi:check"></ha-icon>` : "";
     return (
-      `<button type="button" class="chip${selected ? " selected" : ""}" ${attr}="${esc(value)}" ` +
-      `aria-pressed="${selected}">${check}<span>${esc(label)}</span></button>`
-    );
-  }
-
-  _renderFilterBar(history) {
-    if (!this._config.show_filter_bar || !history.length) return "";
-    const { channel, labels } = this._viewFilter;
-    const presentChannels = [...new Set(history.flatMap(recordChannelKeys))];
-    const channelChips = presentChannels
-      .map((key) => this._chipHtml("data-filter-channel", key, this._channelName(key), channel === key))
-      .join("");
-    let labelChips = "";
-    if (channel) {
-      const configured = labelOptions(this._sentinelConfig, channel).map((o) => lower(o.value));
-      const present = history.filter((r) => recordChannelKeys(r).includes(channel)).flatMap(recordLabelKeys);
-      labelChips = [...new Set([...configured, ...present])]
-        .map((key) => this._chipHtml("data-filter-label", key, labelName(this._sentinelConfig, key), labels.includes(key)))
-        .join("");
-    }
-    return (
-      `<div class="filter-bar" role="toolbar" aria-label="${esc(this._t("filter"))}">${channelChips}</div>` +
-      (labelChips ? `<div class="filter-bar labels">${labelChips}</div>` : "")
+      `<button type="button" class="chip${selected ? " selected" : ""}" data-chip-group="${groupId}" ` +
+      `data-chip-key="${esc(key)}" aria-pressed="${selected}">${check}<span>${esc(label)}</span></button>`
     );
   }
 
@@ -1133,14 +1207,13 @@ class SentinelOverviewCard extends HTMLElement {
     root.className = "section";
     root.innerHTML =
       `<div class="section-title-row"><div class="section-title"></div><div class="section-action"></div></div>` +
-      `<div class="filter-host"></div><div class="rows"></div><div class="empty"></div><div class="load-more"></div>`;
+      `<div class="rows"></div><div class="empty"></div><div class="load-more"></div>`;
     this._scrollAreaEl.appendChild(root);
     const part = (selector) => root.querySelector(selector);
     return {
       root,
       title: part(".section-title"),
       action: part(".section-action"),
-      filter: part(".filter-host"),
       rows: part(".rows"),
       empty: part(".empty"),
       more: part(".load-more"),
@@ -1154,12 +1227,11 @@ class SentinelOverviewCard extends HTMLElement {
     }
   }
 
-  _updateSection(section, { shown, label, actionHtml = "", filterHtml = "", rows, emptyText }) {
+  _updateSection(section, { shown, label, actionHtml = "", rows, emptyText }) {
     section.root.hidden = !shown;
     if (!shown) return;
     if (section.title.textContent !== label) section.title.textContent = label;
     this._setHtml(section.action, actionHtml);
-    this._setHtml(section.filter, filterHtml);
     section.empty.hidden = rows.length > 0;
     if (!rows.length) section.empty.textContent = emptyText;
     const current = section.rows.children;
@@ -1195,10 +1267,12 @@ class SentinelOverviewCard extends HTMLElement {
     const locale = LOCALE_TAG[lang] || undefined;
     const epoch = `${lang}|${new Date().toDateString()}|${this._configVersion}|${this._sentinelConfigVersion}`;
     const all = this._notifications || [];
-    const unacknowledged = all.filter((n) => n.requires_ack && !n.acknowledged && n.show_in_history !== false);
+    const outstanding = all.filter((n) => n.requires_ack && !n.acknowledged && n.show_in_history !== false);
     const filter = this._historyFilter();
     const history = all.filter((n) => matchesFilter(n, filter));
-    const historyItems = this._applyViewFilter(history);
+    const unacknowledged = this._applyChipFilter(outstanding);
+    const historyItems = this._applyChipFilter(history);
+    this._shownUnacknowledged = unacknowledged;
     this._historyCount = historyItems.length;
     const lazy = Boolean(this._observer);
     const shownHistory = lazy ? historyItems.slice(0, this._visible) : historyItems;
@@ -1222,6 +1296,12 @@ class SentinelOverviewCard extends HTMLElement {
     this._setHtml(this._headerEl, `${iconInTicker ? "" : this._titleIconHtml()}<span>${esc(cfg.title)}</span>`);
     this._headerEl.classList.toggle("tappable", Boolean(cfg.tap_action?.action && cfg.tap_action.action !== "none"));
 
+    const filterable = new Set([
+      ...(cfg.show_unacknowledged ? outstanding : []),
+      ...(cfg.show_history ? history : []),
+    ]);
+    this._setHtml(this._filterHostEl, this._renderChips([...filterable]));
+
     this._scrollAreaEl.hidden = !cfg.show_unacknowledged && !cfg.show_history;
     this._updateSection(this._sections.unacknowledged, {
       shown: cfg.show_unacknowledged,
@@ -1235,10 +1315,9 @@ class SentinelOverviewCard extends HTMLElement {
     this._updateSection(this._sections.history, {
       shown: cfg.show_history,
       label: this._t("history"),
-      actionHtml: cfg.show_clear_history && historyItems.length
+      actionHtml: cfg.show_clear_history && historyItems.length && !this._activeChipGroups().length
         ? `<button class="clear-history" data-clear-history>${esc(this._t("clear_history"))}</button>`
         : "",
-      filterHtml: this._renderFilterBar(history),
       rows: rows("history", shownHistory),
       emptyText: this._t("nothing"),
     });
@@ -1256,6 +1335,7 @@ class SentinelOverviewCard extends HTMLElement {
       <ha-card>
         <div class="ticker-host"></div>
         <div class="card-header"></div>
+        <div class="filter-host"></div>
         <div class="scroll-area"></div>
       </ha-card>
       <div class="lightbox-host"></div>`;
@@ -1263,6 +1343,7 @@ class SentinelOverviewCard extends HTMLElement {
     this._cardEl = this.shadowRoot.querySelector("ha-card");
     this._tickerHostEl = this.shadowRoot.querySelector(".ticker-host");
     this._headerEl = this.shadowRoot.querySelector(".card-header");
+    this._filterHostEl = this.shadowRoot.querySelector(".filter-host");
     this._scrollAreaEl = this.shadowRoot.querySelector(".scroll-area");
     this._lightboxHostEl = this.shadowRoot.querySelector(".lightbox-host");
     this._sections = { unacknowledged: this._buildSection(), history: this._buildSection() };
@@ -1294,7 +1375,9 @@ class SentinelOverviewCard extends HTMLElement {
       show_importance: true,
       show_clear_history: true,
       show_delete_button: true,
-      show_filter_bar: false,
+      show_channel_chips: false,
+      show_label_chips: false,
+      show_source_chips: false,
       image_display_mode: "thumbnail",
       history_channels: [],
       history_channels_mode: "include",
@@ -1327,7 +1410,7 @@ class SentinelOverviewCardEditor extends HTMLElement {
   }
 
   setConfig(config) {
-    this._config = config;
+    this._config = migrateConfig(config);
     this._updateForm();
   }
 
@@ -1432,7 +1515,9 @@ class SentinelOverviewCardEditor extends HTMLElement {
       { name: "show_importance", selector: { boolean: {} } },
       { name: "show_clear_history", selector: { boolean: {} } },
       { name: "show_delete_button", selector: { boolean: {} } },
-      { name: "show_filter_bar", selector: { boolean: {} } },
+      { name: "show_channel_chips", selector: { boolean: {} } },
+      { name: "show_label_chips", selector: { boolean: {} } },
+      { name: "show_source_chips", selector: { boolean: {} } },
       {
         name: "image_display_mode",
         selector: select([
@@ -1506,7 +1591,9 @@ SentinelOverviewCardEditor.LABELS = {
   show_importance: "Show importance on each notification",
   show_clear_history: "Show \"Clear\" button on the History section",
   show_delete_button: "Show delete button on history rows",
-  show_filter_bar: "Show channel/label filter chips above History",
+  show_channel_chips: "Show channel filter chips at the top",
+  show_label_chips: "Show label filter chips at the top",
+  show_source_chips: "Show source filter chips at the top",
   image_display_mode: "Image display mode",
   history_channels_mode: "Channel filter mode for History + ticker",
   history_channels: "Channels for History + ticker (empty = no filter; suggests configured channels)",
@@ -1532,5 +1619,5 @@ window.customCards = window.customCards || [];
 window.customCards.push({
   type: CARD_TAG,
   name: "Sentinel Overview Card",
-  description: "Sentinel notification history and unacknowledged notifications, filterable by channel and label.",
+  description: "Sentinel notification history and unacknowledged notifications, filterable by channel, label and source.",
 });

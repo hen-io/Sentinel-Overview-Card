@@ -5,7 +5,9 @@ import vm from "node:vm";
 export function loadCard(file) {
   const defined = new Map();
   const noop = () => {};
+  const timers = [];
   class HTMLElement {
+    isConnected = true;
     attachShadow() {
       this.shadowRoot = { innerHTML: "", addEventListener: noop, querySelector: () => null };
       return this.shadowRoot;
@@ -34,10 +36,12 @@ export function loadCard(file) {
     cancelAnimationFrame: noop,
     setInterval: noop,
     clearInterval: noop,
+    setTimeout: (fn, delay) => timers.push({ fn, delay }),
+    clearTimeout: noop,
   };
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(file, "utf8"), context, { filename: file });
-  return { defined, context, evaluate: (code) => vm.runInContext(code, context) };
+  return { defined, context, timers, evaluate: (code) => vm.runInContext(code, context) };
 }
 
 export function fakeHass(handler) {
