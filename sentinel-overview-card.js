@@ -1,5 +1,5 @@
 
-const CARD_VERSION = "0.2.4";
+const CARD_VERSION = "0.2.5";
 const CARD_TAG = "sentinel-overview-card";
 const IMPORTANCE_LEVELS = ["low", "normal", "high", "critical"];
 
@@ -67,6 +67,11 @@ const STRINGS = {
     channels: "Channels",
     labels: "Labels",
     sources: "Sources",
+    snooze: "Snooze",
+    snoozed_until: "Snoozed until",
+    acknowledged_by: "Acknowledged by",
+    search: "Search notifications",
+    clear_search: "Clear search",
     scheduled: "Scheduled",
     calendar: "Calendar",
     confirm_clear_history: "Clear all history? This can't be undone.",
@@ -85,6 +90,11 @@ const STRINGS = {
     channels: "Kanaler",
     labels: "Etiketter",
     sources: "Kilder",
+    snooze: "Utsett",
+    snoozed_until: "Utsatt til",
+    acknowledged_by: "Bekreftet av",
+    search: "Søk i varsler",
+    clear_search: "Tøm søket",
     scheduled: "Planlagt",
     calendar: "Kalender",
     confirm_clear_history: "Tøm all historikk? Dette kan ikke angres.",
@@ -141,6 +151,11 @@ const CHIP_GROUPS = [
   { id: "label", option: "show_label_chips", title: "labels", icon: "mdi:label-outline", keys: recordLabelKeys },
   { id: "source", option: "show_source_chips", title: "sources", icon: "mdi:import", keys: recordSourceKeys },
 ];
+
+function recordSearchText(record, config) {
+  const labels = recordLabelKeys(record).map((key) => labelName(config, key));
+  return lower([record.title, record.message, record.source, ...recordChannelKeys(record), ...labels].join("\n"));
+}
 
 function migrateConfig(config) {
   if (!config || !("show_filter_bar" in config)) return config;
@@ -278,6 +293,10 @@ function formatRelativeTime(iso, locale, lang) {
   return `${date.toLocaleDateString(locale)} ${time}`;
 }
 
+function tickerAnimation(host) {
+  return host.querySelector(".ticker-track")?.getAnimations?.()[0];
+}
+
 const OVERVIEW_STYLES = `
         :host { display: block; }
         ha-card {
@@ -371,6 +390,34 @@ const OVERVIEW_STYLES = `
           from { transform: translateX(0); }
           to { transform: translateX(-50%); }
         }
+
+        /* MD3 search bar: full corners, surface-container-high, body-large. */
+        .search {
+          flex: 0 0 auto;
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          height: 48px;
+          margin: 4px 16px 8px;
+          padding: 0 4px 0 16px;
+          box-sizing: border-box;
+          border-radius: 24px;
+          background: var(--md-sys-color-surface-container-high, var(--secondary-background-color, rgba(127, 127, 127, 0.12)));
+          color: var(--md-sys-color-on-surface-variant, var(--secondary-text-color));
+        }
+        .search:focus-within { outline: 2px solid var(--md-sys-color-secondary, var(--primary-color)); }
+        .search input {
+          flex: 1 1 auto;
+          min-width: 0;
+          border: none;
+          outline: none;
+          background: transparent;
+          color: var(--md-sys-color-on-surface, var(--primary-text-color));
+          font: inherit;
+          font-size: 16px;
+        }
+        .search input::placeholder { color: inherit; opacity: 1; }
+        .search input::-webkit-search-cancel-button { display: none; }
 
         /* MD3 filter chips: 32px, 8px corners, label-large, state layer, check icon when selected. */
         .filter-host {
@@ -565,6 +612,8 @@ const OVERVIEW_STYLES = `
         .importance-high, .importance-critical { color: var(--error-color, #ff453a); }
         .message { color: var(--primary-text-color); font-size: 0.95em; margin-top: 2px; }
         .meta { color: var(--secondary-text-color); font-size: 0.78em; margin-top: 4px; }
+        .item-actions { align-self: center; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+        .item-actions .text-button { flex-shrink: 0; }
         .ack {
           align-self: center;
           height: 32px;
@@ -582,7 +631,7 @@ const OVERVIEW_STYLES = `
           flex-shrink: 0;
         }
         .ack:hover { box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3); }
-        .delete {
+        .delete, .icon-button {
           align-self: center;
           display: flex;
           align-items: center;
@@ -598,7 +647,8 @@ const OVERVIEW_STYLES = `
           transition: background 0.15s ease, color 0.15s ease;
           flex-shrink: 0;
         }
-        .delete ha-icon { --mdc-icon-size: 20px; }
+        .delete ha-icon, .icon-button ha-icon { --mdc-icon-size: 20px; }
+        .icon-button:hover { background: color-mix(in srgb, currentColor 8%, transparent); }
         .delete:hover {
           background: color-mix(in srgb, var(--error-color, #ff453a) 12%, transparent);
           color: var(--error-color, #ff453a);
@@ -627,6 +677,7 @@ class SentinelOverviewCard extends HTMLElement {
     this._subscribed = false;
     this._unsubscribe = null;
     this._lightboxSrc = null;
+    this._search = "";
     this._onReconnect = () => {
       this._unsubscribe = null;
       this._connect();
@@ -641,6 +692,17 @@ class SentinelOverviewCard extends HTMLElement {
       const ackButton = target.closest("[data-ack-id]");
       if (ackButton) {
         this._acknowledge(ackButton.dataset.ackId);
+        return;
+      }
+      const snoozeButton = target.closest("[data-snooze-id]");
+      if (snoozeButton) {
+        this._snooze(snoozeButton.dataset.snoozeId);
+        return;
+      }
+      if (target.closest("[data-clear-search]")) {
+        this._searchInputEl.value = "";
+        this._setSearch("");
+        this._searchInputEl.focus();
         return;
       }
       const deleteButton = target.closest("[data-delete-id]");
@@ -686,6 +748,10 @@ class SentinelOverviewCard extends HTMLElement {
       show_importance: true,
       show_clear_history: true,
       show_delete_button: true,
+      show_acknowledged_by: false,
+      show_snooze_button: false,
+      snooze_minutes: 60,
+      show_search: false,
       show_channel_chips: false,
       show_label_chips: false,
       show_source_chips: false,
@@ -867,8 +933,9 @@ class SentinelOverviewCard extends HTMLElement {
     this._historyExhausted = records.length < limit || this._historyLoaded >= this._maxItems();
   }
 
-  async _fetchList() {
+  async _fetchList(retryDelay = 5000) {
     const token = ++this._fetchToken;
+    const changes = (this._changesWhileLoading = []);
     this._historyCursor = null;
     this._historyLoaded = 0;
     this._historyExhausted = false;
@@ -884,9 +951,14 @@ class SentinelOverviewCard extends HTMLElement {
       this._trackHistoryPage(first.notifications, limit);
       if (this._api.legacy) this._historyExhausted = true;
       this._merge([...first.notifications, ...more.notifications], true);
+      this._changesWhileLoading = null;
+      for (const change of changes) change();
       this._setSentinelConfig(config);
     } catch (err) {
-      console.error(`${CARD_TAG}: failed to load notifications`, err);
+      if (token !== this._fetchToken || !this.isConnected) return;
+      console.warn(`${CARD_TAG}: failed to load notifications, retrying`, err);
+      clearTimeout(this._retryTimer);
+      this._retryTimer = setTimeout(() => this._fetchList(Math.min(retryDelay * 2, 60000)), retryDelay);
     }
   }
 
@@ -923,20 +995,16 @@ class SentinelOverviewCard extends HTMLElement {
   }
 
   _onUpdate(record) {
-    const idx = this._notifications.findIndex((n) => n.id === record.id);
-    if (idx >= 0) {
-      this._notifications = [
-        ...this._notifications.slice(0, idx),
-        record,
-        ...this._notifications.slice(idx + 1),
-      ];
-    } else {
-      this._notifications = [record, ...this._notifications];
-    }
+    this._changesWhileLoading?.push(() => this._onUpdate(record));
+    const known = this._notifications.some((n) => n.id === record.id);
+    const loadedPast = !this._historyExhausted && this._historyCursor && record.created < this._historyCursor;
+    if (!known && loadedPast && !(record.requires_ack && !record.acknowledged)) return;
+    this._merge([record]);
     this._scheduleRender();
   }
 
   _onDelete(deletedIds) {
+    this._changesWhileLoading?.push(() => this._onDelete(deletedIds));
     const idSet = new Set(deletedIds);
     this._notifications = this._notifications.filter((n) => !idSet.has(n.id));
     this._scheduleRender();
@@ -947,6 +1015,15 @@ class SentinelOverviewCard extends HTMLElement {
       await this._api.call("acknowledge", { notification_id: notificationId });
     } catch (err) {
       console.error(`${CARD_TAG}: failed to acknowledge`, err);
+    }
+  }
+
+  async _snooze(notificationId) {
+    const minutes = Math.min(10080, Math.max(1, Math.round(Number(this._config.snooze_minutes)) || 60));
+    try {
+      await this._api.call("snooze", { notification_id: notificationId, minutes });
+    } catch (err) {
+      console.error(`${CARD_TAG}: failed to snooze`, err);
     }
   }
 
@@ -983,6 +1060,25 @@ class SentinelOverviewCard extends HTMLElement {
     [...this._filterHostEl.querySelectorAll("[data-chip-group]")]
       .find((el) => el.dataset.chipGroup === groupId && el.dataset.chipKey === key)
       ?.focus();
+  }
+
+  _setSearch(value) {
+    this._search = lower(value).trim();
+    this._visible = this._pageSize();
+    this._scheduleRender();
+  }
+
+  _applySearch(records) {
+    if (!this._config.show_search || !this._search) return records;
+    const words = this._search.split(/\s+/);
+    return records.filter((r) => {
+      const text = recordSearchText(r, this._sentinelConfig);
+      return words.every((word) => text.includes(word));
+    });
+  }
+
+  _isFiltered() {
+    return Boolean(this._activeChipGroups().length || (this._config.show_search && this._search));
   }
 
   _activeChipGroups() {
@@ -1073,6 +1169,10 @@ class SentinelOverviewCard extends HTMLElement {
       ? `<button class="ack" data-ack-id="${esc(record.id)}">${esc(this._t("acknowledge"))}</button>`
       : "";
 
+    const snoozeButton = (this._config.show_snooze_button && record.requires_ack && !record.acknowledged && !record.snoozed_until)
+      ? `<button class="text-button" data-snooze-id="${esc(record.id)}">${esc(this._t("snooze"))}</button>`
+      : "";
+
     const deleteButton = (this._config.show_delete_button && (!record.requires_ack || record.acknowledged))
       ? `<button class="delete" data-delete-id="${esc(record.id)}" title="${esc(this._t("delete"))}" aria-label="${esc(this._t("delete"))}"><ha-icon icon="mdi:trash-can-outline"></ha-icon></button>`
       : "";
@@ -1096,6 +1196,12 @@ class SentinelOverviewCard extends HTMLElement {
       metaParts.push(esc(recordLabelKeys(record).map((key) => labelName(this._sentinelConfig, key)).join(", ")));
     }
     metaParts.push(esc(formatRelativeTime(record.created, locale, this._lang())));
+    if (record.snoozed_until && !record.acknowledged) {
+      metaParts.push(esc(`${this._t("snoozed_until")} ${formatRelativeTime(record.snoozed_until, locale, this._lang())}`));
+    }
+    if (this._config.show_acknowledged_by && record.acknowledged_by) {
+      metaParts.push(esc(`${this._t("acknowledged_by")} ${record.acknowledged_by}`));
+    }
 
     return `
       <div class="item">
@@ -1109,7 +1215,7 @@ class SentinelOverviewCard extends HTMLElement {
           <div class="meta">${metaParts.join(" &middot; ")}</div>
           ${fullImageHtml}
         </div>
-        ${ackButton}${deleteButton}
+        ${snoozeButton ? `<div class="item-actions">${snoozeButton}${ackButton}</div>` : ackButton}${deleteButton}
       </div>
     `;
   }
@@ -1156,6 +1262,7 @@ class SentinelOverviewCard extends HTMLElement {
     const items = (this._notifications || [])
       .filter((n) => matchesFilter(n, filter))
       .slice(0, cfg.ticker_limit ?? 10);
+    this._tickerIds = items.map((n) => n.id).join();
 
     if (!items.length) return "";
 
@@ -1191,7 +1298,7 @@ class SentinelOverviewCard extends HTMLElement {
 
   _rowElement(sectionKey, record, locale, epoch, nextCache) {
     const key = `${sectionKey}:${record.id}`;
-    const signature = `${epoch}|${record.updated_at || ""}|${record.acknowledged}|${record.created}`;
+    const signature = `${epoch}|${record.updated_at || ""}|${record.acknowledged}|${record.snoozed_until || ""}|${record.created}`;
     let entry = this._rowCache.get(key);
     if (!entry || entry.signature !== signature) {
       const template = document.createElement("template");
@@ -1270,8 +1377,8 @@ class SentinelOverviewCard extends HTMLElement {
     const outstanding = all.filter((n) => n.requires_ack && !n.acknowledged && n.show_in_history !== false);
     const filter = this._historyFilter();
     const history = all.filter((n) => matchesFilter(n, filter));
-    const unacknowledged = this._applyChipFilter(outstanding);
-    const historyItems = this._applyChipFilter(history);
+    const unacknowledged = this._applyChipFilter(this._applySearch(outstanding));
+    const historyItems = this._applyChipFilter(this._applySearch(history));
     this._shownUnacknowledged = unacknowledged;
     this._historyCount = historyItems.length;
     const lazy = Boolean(this._observer);
@@ -1287,8 +1394,12 @@ class SentinelOverviewCard extends HTMLElement {
 
     const tickerHtml = this._renderTicker(locale, lang);
     if (tickerHtml !== this._lastTickerHtml) {
+      const position = this._tickerIds === this._lastTickerIds ? tickerAnimation(this._tickerHostEl)?.currentTime : null;
+      this._lastTickerIds = this._tickerIds;
       this._lastTickerHtml = tickerHtml;
       this._tickerHostEl.innerHTML = tickerHtml;
+      const animation = position ? tickerAnimation(this._tickerHostEl) : null;
+      if (animation) animation.currentTime = position;
     }
 
     const iconInTicker = Boolean(cfg.show_ticker && cfg.title_icon && tickerHtml);
@@ -1296,11 +1407,18 @@ class SentinelOverviewCard extends HTMLElement {
     this._setHtml(this._headerEl, `${iconInTicker ? "" : this._titleIconHtml()}<span>${esc(cfg.title)}</span>`);
     this._headerEl.classList.toggle("tappable", Boolean(cfg.tap_action?.action && cfg.tap_action.action !== "none"));
 
+    this._searchEl.hidden = !cfg.show_search;
+    this._searchInputEl.placeholder = this._t("search");
+    this._searchInputEl.setAttribute("aria-label", this._t("search"));
+    this._clearSearchEl.hidden = !this._searchInputEl.value;
+    this._clearSearchEl.title = this._t("clear_search");
+    this._clearSearchEl.setAttribute("aria-label", this._t("clear_search"));
+
     const filterable = new Set([
       ...(cfg.show_unacknowledged ? outstanding : []),
       ...(cfg.show_history ? history : []),
     ]);
-    this._setHtml(this._filterHostEl, this._renderChips([...filterable]));
+    this._setHtml(this._filterHostEl, this._renderChips(this._applySearch([...filterable])));
 
     this._scrollAreaEl.hidden = !cfg.show_unacknowledged && !cfg.show_history;
     this._updateSection(this._sections.unacknowledged, {
@@ -1315,7 +1433,7 @@ class SentinelOverviewCard extends HTMLElement {
     this._updateSection(this._sections.history, {
       shown: cfg.show_history,
       label: this._t("history"),
-      actionHtml: cfg.show_clear_history && historyItems.length && !this._activeChipGroups().length
+      actionHtml: cfg.show_clear_history && historyItems.length && !this._isFiltered()
         ? `<button class="clear-history" data-clear-history>${esc(this._t("clear_history"))}</button>`
         : "",
       rows: rows("history", shownHistory),
@@ -1335,6 +1453,11 @@ class SentinelOverviewCard extends HTMLElement {
       <ha-card>
         <div class="ticker-host"></div>
         <div class="card-header"></div>
+        <div class="search" hidden>
+          <ha-icon icon="mdi:magnify"></ha-icon>
+          <input type="search" autocomplete="off" />
+          <button type="button" class="icon-button" data-clear-search hidden><ha-icon icon="mdi:close"></ha-icon></button>
+        </div>
         <div class="filter-host"></div>
         <div class="scroll-area"></div>
       </ha-card>
@@ -1344,6 +1467,10 @@ class SentinelOverviewCard extends HTMLElement {
     this._tickerHostEl = this.shadowRoot.querySelector(".ticker-host");
     this._headerEl = this.shadowRoot.querySelector(".card-header");
     this._filterHostEl = this.shadowRoot.querySelector(".filter-host");
+    this._searchEl = this.shadowRoot.querySelector(".search");
+    this._searchInputEl = this._searchEl.querySelector("input");
+    this._clearSearchEl = this._searchEl.querySelector("[data-clear-search]");
+    this._searchInputEl.addEventListener("input", () => this._setSearch(this._searchInputEl.value));
     this._scrollAreaEl = this.shadowRoot.querySelector(".scroll-area");
     this._lightboxHostEl = this.shadowRoot.querySelector(".lightbox-host");
     this._sections = { unacknowledged: this._buildSection(), history: this._buildSection() };
@@ -1375,6 +1502,10 @@ class SentinelOverviewCard extends HTMLElement {
       show_importance: true,
       show_clear_history: true,
       show_delete_button: true,
+      show_acknowledged_by: false,
+      show_snooze_button: false,
+      snooze_minutes: 60,
+      show_search: false,
       show_channel_chips: false,
       show_label_chips: false,
       show_source_chips: false,
@@ -1515,6 +1646,17 @@ class SentinelOverviewCardEditor extends HTMLElement {
       { name: "show_importance", selector: { boolean: {} } },
       { name: "show_clear_history", selector: { boolean: {} } },
       { name: "show_delete_button", selector: { boolean: {} } },
+      { name: "show_acknowledged_by", selector: { boolean: {} } },
+      { name: "show_snooze_button", selector: { boolean: {} } },
+      ...(this._config?.show_snooze_button
+        ? [
+            {
+              name: "snooze_minutes",
+              selector: { number: { min: 1, max: 10080, mode: "box", unit_of_measurement: "min" } },
+            },
+          ]
+        : []),
+      { name: "show_search", selector: { boolean: {} } },
       { name: "show_channel_chips", selector: { boolean: {} } },
       { name: "show_label_chips", selector: { boolean: {} } },
       { name: "show_source_chips", selector: { boolean: {} } },
@@ -1591,6 +1733,10 @@ SentinelOverviewCardEditor.LABELS = {
   show_importance: "Show importance on each notification",
   show_clear_history: "Show \"Clear\" button on the History section",
   show_delete_button: "Show delete button on history rows",
+  show_acknowledged_by: "Show who acknowledged each notification",
+  show_snooze_button: "Show snooze button on unacknowledged notifications",
+  snooze_minutes: "Snooze for (minutes)",
+  show_search: "Show search field at the top",
   show_channel_chips: "Show channel filter chips at the top",
   show_label_chips: "Show label filter chips at the top",
   show_source_chips: "Show source filter chips at the top",

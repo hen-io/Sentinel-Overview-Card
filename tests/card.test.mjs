@@ -132,3 +132,82 @@ test("show_filter_bar maps to channel and label chips", () => {
   assert.deepEqual({ ...migrate({ show_filter_bar: false, title: "x" }) }, { title: "x" });
   assert.equal(migrate({ show_filter_bar: true, show_label_chips: false }).show_label_chips, false);
 });
+
+function listCard(respond) {
+  card.evaluate("wsPrefix = 'sentinel'");
+  const el = new (card.defined.get("sentinel-overview-card"))();
+  el._config = { language: "en" };
+  el._render = el._scheduleRender = () => {};
+  el._api.hass = fakeHass(respond);
+  return el;
+}
+
+test("search matches every word in text, channel and label names", () => {
+  const el = chipCard({ show_search: true });
+  const records = [
+    { id: "1", title: "Door", message: "Opened", channel: "security", labels: ["front_door"] },
+    { id: "2", title: "Washer", message: "Done", channel: "info", labels: [], source: "Laundry" },
+  ];
+  const search = (text) => {
+    el._search = text;
+    return ids(el._applySearch(records));
+  };
+  assert.equal(search(""), "12");
+  assert.equal(search("front opened"), "1");
+  assert.equal(search("laundry"), "2");
+  assert.equal(search("washer opened"), "");
+  assert.ok(el._isFiltered());
+  el._config.show_search = false;
+  assert.equal(search("washer opened"), "12", "ignored when the field is turned off");
+});
+
+test("an update of an older record keeps the list in order", () => {
+  const el = listCard(() => ({}));
+  el._merge([{ id: "new", created: "2026-03-01" }, { id: "old", created: "2026-01-01" }]);
+  el._historyCursor = "2026-01-01";
+  el._onUpdate({ id: "old", created: "2026-01-01", acknowledged: true });
+  el._onUpdate({ id: "not loaded", created: "2025-01-01", acknowledged: true });
+  assert.deepEqual([...el._notifications].map((n) => n.id), ["new", "old"]);
+  el._onUpdate({ id: "pending", created: "2025-01-01", requires_ack: true, acknowledged: false });
+  assert.equal(el._notifications.at(-1).id, "pending");
+});
+
+test("changes that arrive while the list is loading are kept", async () => {
+  let release;
+  const el = listCard((msg) => {
+    if (msg.type.endsWith("config")) return new Promise((resolve) => { release = () => resolve({ channels: [] }); });
+    return { notifications: msg.outstanding_only ? [] : [{ id: "a", created: "1" }, { id: "gone", created: "0" }] };
+  });
+  const loading = el._fetchList();
+  await new Promise(setImmediate);
+  el._onUpdate({ id: "b", created: "2" });
+  el._onDelete(["gone"]);
+  release();
+  await loading;
+  assert.equal(ids(el._notifications), "ba");
+});
+
+test("loading is retried after an error", async () => {
+  let fail = true;
+  const el = listCard((msg) => {
+    if (fail) throw { code: "not_loaded" };
+    return msg.type.endsWith("config") ? { channels: [] } : { notifications: [{ id: "a", created: "1" }] };
+  });
+  card.timers.length = 0;
+  await el._fetchList();
+  assert.equal(card.timers.length, 1);
+  fail = false;
+  await card.timers.pop().fn();
+  assert.equal(ids(el._notifications), "a");
+});
+
+test("snooze is offered only for unacknowledged notifications when turned on", () => {
+  const el = chipCard({ show_snooze_button: true, show_acknowledged_by: true });
+  const pending = { id: "1", title: "T", message: "M", channel: "info", requires_ack: true, acknowledged: false };
+  assert.match(el._renderItem(pending, "en"), /data-snooze-id="1"/);
+  const snoozed = el._renderItem({ ...pending, snoozed_until: "2026-01-01T10:00:00+00:00" }, "en");
+  assert.doesNotMatch(snoozed, /data-snooze-id/);
+  assert.match(snoozed, /Snoozed until/);
+  assert.match(el._renderItem({ ...pending, acknowledged: true, acknowledged_by: "<Kari>" }, "en"), /Acknowledged by &lt;Kari&gt;/);
+  assert.doesNotMatch(chipCard({})._renderItem({ ...pending, acknowledged_by: "Kari" }, "en"), /data-snooze-id|Kari/);
+});
